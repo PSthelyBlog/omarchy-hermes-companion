@@ -19,6 +19,15 @@ RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 SOCK = RUNTIME_DIR / "hermes-companion.sock"
 
 
+def private_dir(path: Path) -> Path:
+    """`path`, created if needed and readable by this user only: the state files hold screen
+    observations, replies, approval cards and the audit log."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.stat().st_mode & 0o077:
+        os.chmod(path, 0o700)
+    return path
+
+
 class State:
     """Process-wide state; every mutation is atomically written to STATE_FILE."""
 
@@ -39,7 +48,7 @@ class State:
             "updated": time.time(),
             "pid": os.getpid(),
         }
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        private_dir(STATE_DIR)
         self.flush()
 
     def update(self, **kw):

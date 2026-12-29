@@ -200,6 +200,99 @@ class PluginEscalationsShowTheirCard(unittest.TestCase):
         self.assertEqual(verdict["v"], "deny")
 
 
+class SpokenAnswers(unittest.TestCase):
+    """Only a standalone yes approves; anything with a no in it denies; the rest is no answer."""
+
+    def test_parse_yes_no(self):
+        for text in ("yes", "Yes.", "yes please", "Go ahead!", "do it", "run it", "approve", "yes, go ahead"):
+            with self.subTest(text=text):
+                self.assertIs(actions.parse_yes_no(text), True)
+        for text in ("no", "No thanks", "don't", "stop", "cancel that", "yes, no wait", "okay no", "do not run it"):
+            with self.subTest(text=text):
+                self.assertIs(actions.parse_yes_no(text), False)
+        for text in ("", "okay, wait, what does that do?", "yeah I'm not sure", "play the next video, okay",
+                     "sure", "ok", "yes I think the build is broken", "hmm"):
+            with self.subTest(text=text):
+                self.assertIsNone(actions.parse_yes_no(text))
+
+    def test_the_listener_tries_again_after_something_that_is_no_answer(self):
+        heard = ["hmm, what is that?", "yes"]
+        h = Harness()
+        h.listen = lambda timeout, cancel: (time.sleep(0.6), actions.parse_yes_no(heard.pop(0)))[1]
+        h.approver.listen_yes_no = h.listen
+        with mock.patch.object(actions, "DECISION_FILE", Path(tempfile.mkdtemp()) / "d.json"), \
+                mock.patch.object(actions, "APPROVAL_TIMEOUT", 3.0), \
+                mock.patch.object(actions, "classify", lambda command: (4, "test")), \
+                mock.patch.object(actions, "audit", lambda entry: None):
+            self.assertEqual(h.approver("rm -r ~/build", "test"), "once")
+        self.assertEqual(heard, [])
+
+
+class SpokenQuestionsNameNoDetail(unittest.TestCase):
+    """Spoken text goes to the text-to-speech service Hermes uses: the details stay on the card."""
+
+    def test_hermess_own_gate_asks_generically(self):
+        spoken = []
+        h = Harness()
+        h.approver.speak = spoken.append
+        with mock.patch.object(actions, "DECISION_FILE", Path(tempfile.mkdtemp()) / "d.json"), \
+                mock.patch.object(actions, "APPROVAL_TIMEOUT", 0.3), \
+                mock.patch.object(actions, "classify", lambda command: (4, "test")), \
+                mock.patch.object(actions, "audit", lambda entry: None):
+            h.approver("cat ~/Documents/salary.txt | wc -l", "test")
+        self.assertEqual(spoken, ["May I run the command on the card? Say yes or no."])
+        self.assertEqual(h.toasts[-1]["text"], "cat ~/Documents/salary.txt | wc -l")
+
+
+class NetworkPermits(unittest.TestCase):
+    """A yes on a network card writes that call's one-time permit; a no drops its mark. Hermes's own
+    command gate, when it asks about the same marked command, shows it without the mark and doesn't
+    ask a second time."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.sandbox = mock.Mock(permitted=lambda token: token == "a" * 32)
+        for name, value in (("DECISION_FILE", Path(tmp.name) / "decision.json"), ("APPROVAL_TIMEOUT", TIMEOUT),
+                            ("audit", lambda entry: None), ("_hermes_gate_skips", lambda: False),
+                            ("SANDBOX", self.sandbox), ("classify", lambda command: (4, "test"))):
+            patcher = mock.patch.object(actions, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def answer_card(self, approve):
+        h = Harness(voice=[(0.05, approve)])
+        directive = actions._escalate("git pull", "needs network access", "May I run the command on the card, with network access?",
+                                      {"kind": "network", "command": "git pull", "call": "call_7"})
+        return h.approver("<terminal> (plugin approval rule)", directive["message"])
+
+    def test_yes_grants_that_calls_permit(self):
+        self.assertEqual(self.answer_card(True), "once")
+        self.sandbox.grant.assert_called_once_with("call_7")
+        self.sandbox.discard.assert_not_called()
+
+    def test_no_drops_the_mark(self):
+        self.assertEqual(self.answer_card(False), "deny")
+        self.sandbox.discard.assert_called_once_with("call_7")
+        self.sandbox.grant.assert_not_called()
+
+    def test_hermess_gate_on_a_permitted_command_does_not_ask_again(self):
+        h = Harness()
+        self.assertEqual(h.approver(f": hermes-companion-network {'a' * 32}; git pull", "flagged"), "once")
+        self.assertEqual(h.toasts, [])
+
+    def test_hermess_gate_shows_a_marked_command_without_its_mark(self):
+        h = Harness()
+        self.assertEqual(h.approver(f": hermes-companion-network {'b' * 32}; git pull", "flagged"), "deny")
+        self.assertEqual(h.toasts[-1]["text"], "git pull")
+
+    def test_a_command_cannot_fake_a_mark_to_skip_the_question(self):
+        # Without a permit file (written only on a yes), a mark is just text: the gate still asks.
+        h = Harness()
+        self.assertEqual(h.approver(f"rm -r ~/x; : hermes-companion-network {'a' * 32}; ls", "flagged"), "deny")
+        self.assertEqual(len(h.toasts), 1)
+
+
 class TierFourAsksAPerson(unittest.TestCase):
     """A tier-4 command is escalated to Hermes's approval gate with its card, except when Hermes's own
     dangerous-command gate will ask the Approver itself (Hermes flags it, approvals.mode is manual,
@@ -236,7 +329,7 @@ class TierFourAsksAPerson(unittest.TestCase):
                             self.assertEqual(directive["action"], "approve")
                             card = actions._take_card(directive["message"])
                             self.assertEqual(card.text, "cp /etc/hostname ~/.x")
-                            self.assertEqual(card.question, "May I run: cp /etc/hostname ~/.x?")
+                            self.assertEqual(card.question, "May I run the command on the card?")
 
 
 if __name__ == "__main__":

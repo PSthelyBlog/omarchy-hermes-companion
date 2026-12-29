@@ -17,10 +17,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from state import ControlServer, State  # noqa: E402
-from actions import Approver, audit, install_hook, parse_yes_no  # noqa: E402
+from actions import Approver, HermesChanged, audit, install_hook, parse_yes_no  # noqa: E402
+from sandbox import SANDBOX  # noqa: E402
+from voice import remote_stt  # noqa: E402
 
 try:
-    from brain import CompanionAgent, ModelSpec, keep_helpers_uncompressed  # noqa: E402
+    from brain import CompanionAgent, ModelSpec, keep_data_on_picked_models, route_helper_approvals  # noqa: E402
     from catalog import Catalog  # noqa: E402
     from perception import Perceiver, screen_shared  # noqa: E402
     from policy import PolicyConfig, SpeechPolicy  # noqa: E402
@@ -41,6 +43,8 @@ except Exception as _e:  # Hermes missing/broken: record it for the widget and e
 log = logging.getLogger("companion")
 
 CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omarchy/plugins/hermes.companion/companion.json"
+NO_MODEL = ("No model yet: add a provider with 'hermes auth add <provider>' (or log in to Claude Code), "
+            "then pick a vision model in the Hermes Companion panel.")
 DEFAULTS = {
     "vision": {"model": "", "effort": "low", "thinking": True},      # model "" = Hermes' main model (config.yaml)
     "reasoning": {"model": "", "effort": "low", "thinking": True},   # model "" = same as vision
@@ -146,7 +150,9 @@ class Companion:
             self.state.toast(f"{vk} cannot see images — vision model set to {fallback}", "held", "startup")
             cfg["vision"]["model"] = fallback
             self._persist_cfg({"vision": cfg["vision"]})
-        self.agent = self._build_agent()
+        keep_data_on_picked_models()   # before any agent: no auxiliary models, helpers contained (brain)
+        self.agent: CompanionAgent | None = None
+        self._swap_agent()   # without a usable model yet, it waits for one (NO_MODEL)
         self._publish_models()
         self.state.update(actions=bool(cfg.get("actions")))
         self.state.update(language=cfg.get("language") or "auto")
@@ -169,7 +175,6 @@ class Companion:
     # ------------------------------------------------------------ actions
     def _install_approver(self):
         """Route Hermes' dangerous-command gate (child agents included) to toast + voice."""
-        from tools import delegate_tool_config
         from tools.terminal_tool import set_approval_callback
 
         self.approver = Approver(
@@ -180,13 +185,8 @@ class Companion:
             publish=lambda pending: self.state.update(approval=pending),
         )
         set_approval_callback(self.approver)
-        # Subagent worker threads normally get an auto-deny callback (delegation.subagent_auto_approve);
-        # in this process the human is reachable through toast + voice, so route them to the approver.
-        # delegate_tool_child_run imports the getter from tools.delegate_tool, so patch it there too.
-        from tools import delegate_tool
-        delegate_tool_config._get_subagent_approval_callback = lambda: self.approver
-        delegate_tool._get_subagent_approval_callback = lambda: self.approver
-        keep_helpers_uncompressed()   # helpers are Hermes agents too
+        route_helper_approvals(self.approver)   # helpers' flagged commands come to the same card
+        SANDBOX.install()   # helper commands: no network unless the user said yes on the card
         install_hook(self.approver)   # tool policy: screen ticks, outbound after local reads, helper tasks, tiers
         os.environ["HERMES_INTERACTIVE"] = "1"   # tells Hermes' gate a human can answer
 
@@ -198,9 +198,7 @@ class Companion:
     def set_actions(self, enabled: bool) -> str:
         self.cfg["actions"] = bool(enabled)
         self._persist_cfg({"actions": bool(enabled)})
-        new = self._build_agent()
-        new.adopt_history(self.agent)
-        self.agent = new
+        self._swap_agent()
         self.state.update(actions=bool(enabled))
         audit({"kind": "actions", "enabled": bool(enabled)})
         return f"actions={'on' if enabled else 'off'}"
@@ -209,18 +207,14 @@ class Companion:
         language = language.strip() or "auto"
         self.cfg["language"] = language
         self._persist_cfg({"language": language})
-        new = self._build_agent()
-        new.adopt_history(self.agent)
-        self.agent = new
+        self._swap_agent()
         self.state.update(language=language)
         return f"language={language}"
     def set_user_context(self, user_context: str) -> str:
         user_context = user_context.strip()
         self.cfg["user_context"] = user_context
         self._persist_cfg({"user_context": user_context})
-        new = self._build_agent()
-        new.adopt_history(self.agent)
-        self.agent = new
+        self._swap_agent()
         self.state.update(user_context=user_context)
         return f"user_context={user_context or '(default)'}"
 
@@ -235,6 +229,9 @@ class Companion:
             self.state.update(last_error=f"voice: {e}")
 
     def on_voice_request(self, text: str, source: str = "voice"):
+        if self.agent is None:
+            self.state.toast(NO_MODEL, "held", "no-model")
+            return
         self.set_status("thinking")
         try:
             reply = self.agent.ask(text, source=source)
@@ -250,10 +247,14 @@ class Companion:
         self.say(reply)
 
     def say(self, text: str):
+        """Speak, unless the companion is muted (Quiet in the widget): then nothing is spoken, so nothing
+        reaches the text-to-speech provider. Replies and approval cards are still shown."""
         if not text:
             return
         with self._speak_lock:
-            if self.voice:
+            if self.state.get("muted"):
+                pass
+            elif self.voice:
                 self.voice.speak(text)
             else:
                 notify("Hermes", text)
@@ -261,6 +262,8 @@ class Companion:
 
     # ------------------------------------------------------------ perception loop
     def tick(self):
+        if self.agent is None:
+            return   # no model to show the screen to: don't capture it
         frame = self.perceiver.observe(eyes_enabled=self.state.get("eyes"))
         self.state.update(ticks=self.state.get("ticks", 0) + 1)
         if not self.state.get("eyes"):
@@ -364,6 +367,27 @@ class Companion:
             model_key=v["model"], model=v["model"].partition(":")[2], effort=v["effort"], thinking=v["thinking"],
         )
 
+    def _swap_agent(self):
+        """Rebuild the agent for the current settings, carrying the conversation over. Without a model
+        it can build (a new install with no provider credentials, or none picked yet), the companion
+        waits: no screen ticks, requests answered with NO_MODEL, until a model is picked in the widget.
+        A Hermes lacking what the companion relies on still stops it (HermesChanged)."""
+        try:
+            new = self._build_agent()
+        except HermesChanged:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if self.agent is not None:
+                raise
+            log.warning("no usable model yet: %s", e)
+            self.state.update(last_error=f"{NO_MODEL} ({e})")
+            return
+        if self.agent is not None:
+            new.adopt_history(self.agent)
+        elif str(self.state.get("last_error") or "").startswith(NO_MODEL):
+            self.state.update(last_error="")
+        self.agent = new
+
     def _build_agent(self) -> CompanionAgent:
         v = _spec(self.cfg["vision"])
         r = _spec(self.cfg["reasoning"]) if self.cfg["reasoning"]["model"] else None
@@ -402,7 +426,8 @@ class Companion:
             return f"error: {e}"
         # carry the conversation over (without screen turns if the reasoning provider changed);
         # don't block on an in-flight turn (may be in a retry backoff).
-        new.adopt_history(self.agent)
+        if self.agent is not None:
+            new.adopt_history(self.agent)
         self.agent = new
         self._persist_cfg({role: d})
         self.state.update(last_error="")
@@ -455,6 +480,11 @@ class Companion:
         if op == "listen":
             if not self.voice:
                 return "voice not ready"
+            remote = remote_stt()
+            if remote:
+                self.state.toast("Voice is off: Hermes would send your speech to " + remote + ". Set stt.provider: "
+                                 "local in Hermes's config.yaml (faster-whisper) to talk to the companion.", "held", "voice")
+                return f"refused: speech-to-text is not local ({remote})"
             return "listening" if self.voice.listen() else "already listening"
         if op == "toggle-mute":
             v = not self.state.get("muted")
@@ -497,7 +527,8 @@ class Companion:
                 self.voice.hush()
             return "hushed"
         if op == "forget":
-            self.agent.forget()
+            if self.agent is not None:
+                self.agent.forget()
             self.perceiver.reset()
             self.state.update(last_observation="", last_remark="", remarks=[])
             self.state.toast("Forgot our conversation and everything I saw.", "reply")
@@ -544,7 +575,12 @@ def main():
 
         print(send_command(args.ctl))
         return
-    Companion(load_config()).run()
+    try:
+        Companion(load_config()).run()
+    except HermesChanged as e:   # refuse to run without a protection rather than run without it
+        State().update(status="error", last_error=str(e))
+        log.error("%s", e)
+        sys.exit(78)  # EX_CONFIG: no restart loop
 
 
 if __name__ == "__main__":

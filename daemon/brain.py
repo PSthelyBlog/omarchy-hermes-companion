@@ -10,6 +10,9 @@ Two roles:
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import importlib
 import json
 import logging
 import os
@@ -23,7 +26,7 @@ from typing import Any, Optional
 HERMES_ROOT = Path(os.environ.get("HERMES_AGENT_DIR", Path.home() / ".hermes/hermes-agent"))
 sys.path.insert(0, str(HERMES_ROOT))
 
-from actions import GUARD, REQUEST, SCREEN  # noqa: E402
+from actions import GUARD, REQUEST, SCREEN, HermesChanged  # noqa: E402
 
 log = logging.getLogger("companion.agent")
 
@@ -155,7 +158,8 @@ def _drop_screen_turns(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def _make_agent(spec: ModelSpec, user_name: str, system_prompt: str, tools: bool, max_iterations: int, actions: bool = False):
+def _make_agent(spec: ModelSpec, user_name: str, system_prompt: str, tools: bool, max_iterations: int,
+                actions: bool = False, sees: bool = False):
     from run_agent import AIAgent
 
     # Children inherit the parent's toolsets, so the action agent must carry terminal+file
@@ -179,30 +183,209 @@ def _make_agent(spec: ModelSpec, user_name: str, system_prompt: str, tools: bool
     agent.tools = [t for t in (agent.tools or []) if tools and t["function"]["name"] in allowed]
     agent.valid_tool_names = {t["function"]["name"] for t in agent.tools}
     _no_compression(agent)
+    _no_fallback(agent)
+    _own_images_only(agent, sees)
     return agent
 
 
+def _require(obj, name: str, what: str):
+    """The setting or function the companion is about to switch off must exist: on a Hermes where
+    it was renamed, switching it off would silently do nothing."""
+    if not hasattr(obj, name):
+        raise HermesChanged(what)
+
+
 def _no_compression(agent):
-    """No context compression or micro-compaction (see MAX_SCREEN_TURNS): no auxiliary summary call."""
+    """No context compression or micro-compaction (see MAX_SCREEN_TURNS): no auxiliary summary call.
+    compression_enabled also stops the summaries Hermes 1.x prepares in the background; that Hermes
+    has no micro-compaction left to switch off."""
+    _require(agent, "compression_enabled", "its context compression switch (AIAgent.compression_enabled)")
     agent.compression_enabled = False
     compressor = getattr(agent, "context_compressor", None)
-    if compressor is not None and hasattr(compressor, "_micro_compact_enabled"):
+    if hasattr(compressor, "_micro_compact"):
+        _require(compressor, "_micro_compact_enabled", "its micro-compaction switch (_micro_compact_enabled)")
         compressor._micro_compact_enabled = False
 
 
-def keep_helpers_uncompressed():
-    """Helpers (delegate_task) are Hermes agents too: build them without context compression."""
+def _no_fallback(agent):
+    """No fallback provider: when its model fails, the agent stops instead of moving the conversation
+    to another provider or model."""
+    _require(agent, "_fallback_chain", "its fallback chain (AIAgent._fallback_chain)")
+    agent._fallback_chain = []
+    agent._fallback_model = None
+    agent._fallback_index = 0
+
+
+IMAGE_WITHHELD = "[image not shown: Hermes Companion sends images only to the vision model you picked]"
+
+
+def _own_images_only(agent, sees: bool):
+    """Images go to this agent's own model or nowhere. When Hermes doesn't know that a model takes
+    images (models.dev has no entry for it, or can't be reached), it has an auxiliary vision model,
+    which can belong to another provider, describe each image instead. Here that description is a
+    placeholder, and an agent the companion sends frames to (`sees`: its vision model, checked
+    against the catalog at startup) gets them natively."""
+    _require(agent, "_describe_image_for_anthropic_fallback",
+             "how it turns images into text for models without vision (_describe_image_for_anthropic_fallback)")
+    _require(agent, "_model_supports_vision", "its vision check (_model_supports_vision)")
+    agent._describe_image_for_anthropic_fallback = lambda image_url, role="user": IMAGE_WITHHELD
+    if sees:
+        agent._model_supports_vision = lambda: True
+
+
+def _route(agent) -> tuple:
+    return (getattr(agent, "provider", None), getattr(agent, "model", None),
+            str(getattr(agent, "base_url", "") or "").rstrip("/"), getattr(agent, "acp_command", None))
+
+
+def contain_helpers():
+    """Helpers (delegate_task) are Hermes agents too. Build them on the companion's own route, with no
+    context compression and no fallback provider: Hermes would give a helper `delegation.fallback_providers`
+    (or its parent's chain) and switch to it when the model fails, or bind it there at once when the
+    model can't be reached. A helper that would still run anywhere else is refused (ValueError, which
+    Hermes returns to the model as the hand-over's error)."""
     from tools import delegate_tool
     build = delegate_tool._build_child_agent
-    if getattr(build, "companion_uncompressed", False):
+    if getattr(build, "companion_contained", False):
         return
 
+    runtime = getattr(delegate_tool, "_resolve_child_runtime", None)
+    if runtime is not None and not getattr(runtime, "companion_contained", False):
+        def _resolve_child_runtime(*args, **kwargs):
+            rt = runtime(*args, **kwargs)
+            rt["fallback_model"] = None   # the helper is built without a fallback chain
+            return rt
+        _resolve_child_runtime.companion_contained = True
+        delegate_tool._resolve_child_runtime = _resolve_child_runtime
+
     def _build_child_agent(*args, **kwargs):
+        parent = kwargs.get("parent_agent")
         child = build(*args, **kwargs)
-        _no_compression(child)
+        try:
+            _no_compression(child)
+            _no_fallback(child)
+            _own_images_only(child, sees=False)
+            refusal = None
+        except HermesChanged as e:
+            refusal = f"Refused by Hermes Companion: {e} Tell the user."
+        if refusal is None and (parent is None or getattr(child, "_fallback_activated", False) or _route(child) != _route(parent)):
+            refusal = (f"Refused by Hermes Companion: the helper would run on {getattr(child, 'model', '?')} via "
+                       f"{getattr(child, 'provider', '?')}, not on the companion's model. Tell the user.")
+        if refusal:
+            with contextlib.suppress(Exception):
+                child.close()
+            raise ValueError(refusal)
         return child
-    _build_child_agent.companion_uncompressed = True
+    _build_child_agent.companion_contained = True
     delegate_tool._build_child_agent = _build_child_agent
+
+
+def route_helper_approvals(approver):
+    """Hermes gives a helper's worker thread the approval callback `delegation.subagent_auto_approve`
+    picks: deny every flagged command, or approve it without asking. In this process the user can
+    answer through the card and voice, so a helper's flagged commands come to the approver like the
+    companion's own. Hermes's child runner imports the getter by name (from tools.delegate_tool before
+    Hermes 0.23, from agent.subagents.config since), so every module holding it gets the replacement."""
+    from tools import delegate_tool_config
+    _require(delegate_tool_config, "_get_subagent_approval_callback",
+             "how it picks a helper's approval callback (_get_subagent_approval_callback)")
+    for runner in ("agent.subagents.child_run", "tools.delegate_tool_child_run", "tools.delegate_tool"):
+        with contextlib.suppress(ImportError):
+            importlib.import_module(runner)   # loaded now, so the sweep below reaches its reference
+    original = delegate_tool_config._get_subagent_approval_callback
+
+    def _get_subagent_approval_callback():
+        return approver
+    _get_subagent_approval_callback.companion_routed = True
+    _rebind({id(original): (original, _get_subagent_approval_callback)})
+
+
+def _aux_refusal(name: str, is_async: bool):
+    def refuse(*args, **kwargs):
+        task = kwargs.get("task") or (args[0] if args and isinstance(args[0], str) else "")
+        log.warning("refused an auxiliary model call (%s, task %s)", name, task or "?")
+        if name.startswith("get_"):
+            return None, None   # "no auxiliary model configured": callers skip the feature
+        raise RuntimeError(f"Refused by Hermes Companion: Hermes's auxiliary model ({task or name}) is off here; the "
+                           "companion sends your data only to the models you picked.")
+
+    async def arefuse(*args, **kwargs):
+        return refuse(*args, **kwargs)
+    fn = arefuse if is_async else refuse
+    fn.companion_refused = True
+    return fn
+
+
+def _no_auxiliary_calls():
+    """No auxiliary model calls in this process. Hermes has an auxiliary client for side tasks
+    (summaries, image descriptions, approval judgments, mixture-of-agents…) that can use another
+    provider than the one picked for the companion. The routes known to reach it are closed one by
+    one; this closes the client itself, so a route nobody found yet fails instead of sending.
+    Callers that bound a reference already (``from agent.auxiliary_client import call_llm``) get
+    the refusal too."""
+    import agent.auxiliary_client as aux
+    for name in ("call_llm", "async_call_llm"):
+        _require(aux, name, f"its auxiliary model client (agent.auxiliary_client.{name})")
+    if getattr(aux.call_llm, "companion_refused", False):
+        return
+    replaced = {}
+    for name in ("call_llm", "async_call_llm", "get_text_auxiliary_client", "get_async_text_auxiliary_client"):
+        fn = getattr(aux, name, None)
+        if callable(fn):
+            replaced[id(fn)] = (fn, _aux_refusal(name, asyncio.iscoroutinefunction(fn)))
+            setattr(aux, name, replaced[id(fn)][1])
+    _rebind(replaced)
+
+
+def _rebind(replaced: dict):
+    """Swap every module-level reference to a replaced function for its replacement."""
+    for mod in list(sys.modules.values()):
+        attrs = getattr(mod, "__dict__", None)
+        if not isinstance(attrs, dict):
+            continue
+        for key, value in list(attrs.items()):
+            hit = replaced.get(id(value))
+            if hit is not None and hit[0] is value:
+                with contextlib.suppress(Exception):
+                    setattr(mod, key, hit[1])
+
+
+def _no_moa_turns():
+    """Hermes runs a user message that starts with its hidden mixture-of-agents marker through other
+    models. The tool policy refuses helper tasks that carry it; here the marker is not decoded at
+    all, so it stays plain text. (Hermes 1.x has no such marker.)"""
+    try:
+        from hermes_cli import moa_config
+    except ImportError:
+        return   # no mixture-of-agents in this Hermes
+    decode = getattr(moa_config, "decode_moa_turn", None)
+    if callable(decode) and not getattr(decode, "companion_refused", False):
+        def decode_moa_turn(message):
+            return message, None
+        decode_moa_turn.companion_refused = True
+        moa_config.decode_moa_turn = decode_moa_turn
+        _rebind({id(decode): (decode, decode_moa_turn)})
+
+
+def _no_native_search():
+    """With some providers (xAI, OpenAI Codex) Hermes can swap web_search for the provider's own
+    server-side search, which the tool policy never sees. Keep it a tool call the policy checks."""
+    try:
+        from agent.transports import codex
+    except ImportError:
+        return
+    for name in ("_xai_prefers_native_web_search", "_openai_prefers_native_web_search"):
+        if hasattr(codex, name):
+            setattr(codex, name, lambda: False)
+
+
+def keep_data_on_picked_models():
+    """In-process Hermes settings that keep the companion's data on the models picked for it. Call
+    before any agent is built; raises HermesChanged when this Hermes lacks what they rely on."""
+    _no_auxiliary_calls()
+    _no_moa_turns()
+    _no_native_search()
+    contain_helpers()
 
 
 def _split_turns(history: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -276,11 +459,15 @@ class CompanionAgent:
         self.reasoning = reasoning or vision
         self.split = reasoning is not None and reasoning.key != vision.key
         self.actions = actions
-        self.agent = _make_agent(self.reasoning, user_name, self.system_prompt, tools=True, max_iterations=6)
+        # Frames go to the reasoning agents in native mode (there they are the vision model), to the
+        # eyes in split mode.
+        self.agent = _make_agent(self.reasoning, user_name, self.system_prompt, tools=True, max_iterations=6,
+                                 sees=not self.split)
         # Request-only twin with delegate_task. Separate instance so screen ticks never get its
         # schema (and keep their prompt cache); it shares `history` by reference at call time.
-        self.actor = _make_agent(self.reasoning, user_name, self.system_prompt, tools=True, max_iterations=10, actions=True) if actions else None
-        self.eyes = _make_agent(self.vision, user_name, DESCRIBE_PROMPT, tools=False, max_iterations=1) if self.split else None
+        self.actor = _make_agent(self.reasoning, user_name, self.system_prompt, tools=True, max_iterations=10, actions=True,
+                                 sees=not self.split) if actions else None
+        self.eyes = _make_agent(self.vision, user_name, DESCRIBE_PROMPT, tools=False, max_iterations=1, sees=True) if self.split else None
         log.info(
             "agent ready: reasoning=%s (effort=%s thinking=%s) vision=%s%s tools=%s",
             self.reasoning.key, self.reasoning.effort, self.reasoning.thinking, self.vision.key,
@@ -300,11 +487,11 @@ class CompanionAgent:
                 msg["content"] = [p for p in msg["content"] if p.get("type") == "text"] or [{"type": "text", "text": "[earlier screen frame omitted]"}]
                 msg["content"].append({"type": "text", "text": "[screen frame omitted to save context]"})
 
-    def _turn(self, content: Any, kind: str, agent=None) -> str:
+    def _turn(self, content: Any, kind: str, agent=None, request: str = "") -> str:
         """One model turn. `kind` (SCREEN or REQUEST) is what the tool policy checks each tool call
         against: a screen tick may call none."""
         agent = agent or self.agent
-        with self._lock, GUARD.turn(kind):
+        with self._lock, GUARD.turn(kind, request):
             # No later turn consumes a detached delegate_task result here, so declare the
             # session stateless: Hermes then runs children synchronously and the helper's
             # result comes back inside this very turn (ContextVar → must be set per thread).
@@ -382,4 +569,4 @@ class CompanionAgent:
             f"Reply in plain spoken prose (no JSON, no markdown, no lists), 1-4 sentences unless "
             f"more is truly needed. {self.language_rule}"
         )
-        return _redact(self._turn(msg, REQUEST, agent=self.actor if self.actions else None))
+        return _redact(self._turn(msg, REQUEST, agent=self.actor if self.actions else None, request=transcript))

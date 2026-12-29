@@ -17,6 +17,8 @@ Only your requests use tools: read-only ones (web search/extract, file read/sear
   Omarchy's Hermes package installs an older release first: run `hermes update` once before installing the companion.
 - At least one model provider credential (`hermes auth add …` or a Claude Code login). Not required to install; pick a vision model in the widget afterwards.
 - Local speech-to-text (`faster-whisper`, from Hermes's `voice` extra, which `install.sh` asks Hermes to install) for voice requests.
+  Voice stays off while Hermes would send audio elsewhere (its `stt.provider` names a cloud service, or no local backend is installed).
+- For **Actions**: unprivileged user namespaces, on by default on Arch and Omarchy (helper commands run in a sandbox, see *Actions*).
 
 ## Install
 ```bash
@@ -43,8 +45,9 @@ Hermes's `voice` extra is left installed, since Hermes's own voice mode uses it 
 | `faster-whisper`, `sounddevice` (PyPI) | local speech-to-text, mic capture | Hermes's `voice` extra: `install.sh` runs `hermes pm install --extra voice` |
 | `pillow` (PyPI) | screenshot scaling | Hermes (core dependency) |
 | Python 3 (`/usr/bin/python3`) | starts the daemon and `--ctl` commands | Omarchy base |
+| `unshare` (util-linux) | the sandbox helper commands run in (Actions), set up with the system Python | Arch base |
 | `grim`, `hyprctl`, `notify-send`, PipeWire (`pw-record`, `pactl`, `wpctl`) | screenshots, window info, notifications, audio | Omarchy base; `install.sh` offers `omarchy pkg add` if missing |
-| Edge TTS (via Hermes, network) | default voice output | Hermes |
+| Edge TTS (Microsoft, via Hermes, network) | default voice output: what the companion says is sent to Microsoft's service (see *Privacy*) | Hermes; a local voice with `hermes setup tts` |
 | Model provider APIs (Anthropic, Nous Portal, …) | screen ticks and answers are sent to the selected provider | user credentials via `hermes auth` |
 
 Screenshots are held in memory only and sent to the selected vision model; nothing is written to disk by the plugin
@@ -68,21 +71,42 @@ commands use only the standard library and stay on the system Python.
 Toggle **Actions** in the popup (or `--ctl toggle-actions`). Voice/text requests can then get
 things *done*: the companion never runs commands itself — it hands the task to a Hermes
 subagent (`delegate_task`) that has `terminal` and file tools. Screen ticks can never trigger
-actions. Each hand-over asks you first: its card shows the task and its context, the question is
-spoken, and nothing starts without your yes. A task can't carry images.
+actions. Each hand-over asks you first: its card shows all of the task and its context (at most 1,500
+characters), a short question is spoken, and nothing starts without your yes. A task can't carry images.
 Every child command then passes through Hermes' own safety gate plus the companion policy
-(`daemon/actions.py`):
+(`daemon/actions.py`).
+
+**No network without your yes.** Helper commands run in a sandbox (`daemon/sandbox.py`, util-linux `unshare`): as
+you, on your files, but without network access and without your session's services: `/run` is empty inside and the
+sockets in `/tmp` are covered, so a command can't reach D-Bus, `systemd-run --user`, Hyprland, tmux, a browser or
+Docker to start something outside the sandbox. It sees only its own processes. Nor can it plant something that would
+run later outside the sandbox: the hidden files and folders of your home (`~/.bashrc`, `~/.gitconfig`, `~/.ssh`,
+`~/.config`, `~/.hermes`, the companion itself…), the files they link to, and the folders on your `PATH` are read-only
+inside, and no entry can be added or removed at the top of your home (your folders stay writable, and `~/.cache` and
+Hermes's terminal folder too). Each command takes about 35 ms longer to start.
+
+A command that needs the network (`curl`, `git pull`, `pip install`, `ssh`, …) asks first, and its card says so: on a
+yes it runs once outside the sandbox, from a clean shell (Hermes passes each command's exported variables on to the
+next; those an earlier command set don't reach it). It then runs with the network fully, along with anything it starts:
+`npm install` runs the project's install scripts, which earlier commands may have changed. Any other command that
+tries the network simply fails. If the sandbox can't be set up (no user namespaces), or Hermes's terminal runs commands
+elsewhere (a `docker`, `ssh` or other non-local backend), hand-overs are refused.
 
 | Tier | What | Behaviour |
 |---|---|---|
 | 0-3 | reads, builds, git, writes/deletes inside `$HOME` (not dotfiles), `/tmp` | runs |
-| 4 | Hermes dangerous patterns (recursive delete, force push, pipe-to-shell, service restarts, …), anything touching dotfiles or paths outside `$HOME`, `pkill`, credential files | **asks**: toast with Run / Skip + spoken "May I run …? say yes or no" (30 s, silence = no) |
+| network | commands that need the network (above) | **asks**, naming network access; runs outside the sandbox only on a yes |
+| 4 | Hermes dangerous patterns (recursive delete, force push, pipe-to-shell, service restarts, …), anything naming hidden files and folders of `$HOME` (`~/.config`, `~/.ssh`, `~/.netrc`, …) or paths outside it, `pkill`, credential files | **asks**: toast with Run / Skip + spoken "May I run the command on the card? Say yes or no" (30 s, silence = no) |
 | 5 | Hermes hardline floors (`rm -rf ~`, `dd` to devices, `mkfs`, …), `sudo`/`pkexec`, system-scope `systemctl`, shutdown | refused |
 
 In the companion, Hermes's approvals run in `manual` mode whatever `approvals.mode` says, so every approval comes to
 you: never to the smart-mode guardian model, and `off` doesn't skip it. A command that Hermes's own gate flags is asked
 there (on the same card), which also lets through commands you have told Hermes to always allow. Only yolo would skip
 the asking; the daemon never turns it on, and the companion refuses such calls if it is.
+
+A spoken answer counts only when it is a plain yes ("yes", "yes please", "go ahead", "do it", "run it", "approve")
+said on its own; anything with a no in it is a no, and anything else (a sentence that happens to contain "okay",
+someone else talking, a video) is no answer: the companion keeps listening until the card times out.
 
 Each approval request has an id, shown as `approval` in `--ctl status` while it waits. Run / Skip and
 `--ctl decide <request> <yes|no>` answer only that request: once it is settled (answered, by voice too, or
@@ -102,21 +126,43 @@ Screen ticks run no tools. A tick is driven by what is on screen, and a webpage,
 text there, so every tool call made during a tick is refused before it runs, with Actions on or off. The screen stays
 in the conversation, so requests don't trust it either: once the conversation has read a local file (or a helper has
 run a command), a web search or page fetch first shows its query or URLs on an approval card and asks out loud;
-silence = no. **Forget** resets this.
+silence = no. **Forget** resets this. A page fetch to an address that neither your request nor an earlier web result
+named asks too, local data or not: an address alone can carry data out. Reading or searching the hidden files and
+folders of your home (`~/.config`, `~/.ssh`, `~/.netrc`, `~/.hermes`, …), where settings and credentials live, asks
+first as well.
 
-Your data goes only to the models you picked for the companion. Requests and helpers run a fixed set of tools (web
-search and fetch, file read, search and write, and with Actions the terminal and the helper itself); anything else is
-refused. There are no image tools: the only images a model gets are the screen frames, sent to your vision model.
-Hermes would send an image, and the question about it, to its auxiliary vision model, which can belong to another
-provider. Hermes's context compression is off for the same reason, in the companion and its helpers, since it
-summarizes the conversation with an auxiliary model; the companion keeps the conversation short itself instead
-(below). A helper runs on the companion's model; if Hermes's `delegation` settings pin another provider, model or
-endpoint, hand-overs are refused.
+Your data goes only to the models you picked for the companion, and to the web services your requests use (web
+search and page fetches, asked about as above). Requests and helpers run a fixed set of tools (web search and fetch,
+file read, search and write, and with Actions the terminal and the helper itself); anything else is refused. There
+are no image tools: the only images a model gets are the screen frames, sent to your vision model.
+Hermes has an auxiliary model for side tasks (summaries, image descriptions, approval judgments, mixture-of-agents),
+which can belong to another provider; in the companion's process it is switched off entirely, so any call to it
+fails instead of sending. In particular: when Hermes doesn't know that a model takes images (models.dev has no entry
+for it, or can't be reached), it would have that auxiliary model describe each image; the companion sends frames to
+your vision model natively instead, and never shows other images. Hermes's context compression is off, in the
+companion and its helpers, since it summarizes the conversation with the auxiliary model; the companion keeps the
+conversation short itself instead (below). Hermes's hidden mixture-of-agents marker is not decoded, and a helper task
+carrying it is refused. Web search always stays a tool call the policy sees: with an xAI or OpenAI Codex model Hermes
+could switch it to the provider's own server-side search, which the companion turns off; and a search backend that is
+itself a language model (Hermes's `xai` or `openai-native` web backends) is refused.
+A helper runs on the companion's model, with no fallback: Hermes's `delegation.fallback_providers` is not used, so if
+the model fails, the helper stops instead of moving to another provider. If Hermes's `delegation` settings pin another
+provider, model or endpoint, hand-overs are refused. If a Hermes update removes one of the settings or functions the
+companion relies on for this, the companion refuses to start (the widget shows why) rather than run without it.
+
+Speech: what you say is transcribed on this machine (`faster-whisper`), or not at all. If Hermes would send the audio
+to a cloud service, voice requests and spoken answers to approval cards stay off, and the cards' buttons still work.
+What the companion *says* (its replies, remarks and approval questions) goes to Hermes's text-to-speech provider:
+Edge TTS by default, an online Microsoft service. Approval questions are spoken without details ("May I run the
+command on the card?"); the details stay on the card. For speech that stays on this machine, pick a local voice with
+`hermes setup tts` (Piper, KittenTTS or NeuTTS), or switch the widget to **Quiet**: then the companion says nothing at all
+(replies and cards are still shown).
 
 Secret values the models write out (API keys and tokens in well-known formats, private keys, `NAME=value` lines whose
 name ends in key/token/password…) are masked before they are toasted, stored, logged or spoken, and in split mode
 before the vision model's description reaches the reasoning model. Screenshots themselves are not altered.
-The conversation (and with it the frames, descriptions and window titles seen) is kept in memory until the daemon
+The companion's state folder (`~/.local/state/hermes-companion/`: recent observations and replies, the approval log)
+is readable by you only. The conversation (and with it the frames, descriptions and window titles seen) is kept in memory until the daemon
 restarts or you press **Forget** in the panel (`--ctl forget`); pausing the eyes stops new captures but does not
 forget. It is trimmed as it grows: past about 120 screen checks or 60k tokens, the oldest screen checks go first,
 then your oldest requests. Switching to a model from a different provider carries only your spoken/typed exchanges over, never the

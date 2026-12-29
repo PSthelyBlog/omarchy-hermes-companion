@@ -24,6 +24,7 @@ fi
 echo "==> Removing runtime state"
 rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/hermes-companion"
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$UID}/hermes-companion.sock"
+rm -rf "${XDG_RUNTIME_DIR:-/run/user/$UID}/hermes-companion"   # sandbox scripts and network permits
 rm -f "$PLUGIN_DIR/.installed"
 
 echo "Done. Delete the plugin with: omarchy plugin remove hermes.companion"

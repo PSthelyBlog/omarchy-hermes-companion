@@ -18,6 +18,21 @@ sys.path.insert(0, str(HERMES_ROOT))
 
 log = logging.getLogger("companion.voice")
 
+LOCAL_STT = {"local", "local_command"}   # Hermes's speech-to-text backends that run on this machine
+
+
+def remote_stt() -> str:
+    """"" when Hermes transcribes speech on this machine, else where it would send the audio (its STT
+    provider: a cloud service when `stt.provider` names one, or when no local backend is installed)."""
+    try:
+        from tools import transcription_tools as tt
+        provider = str(tt._get_provider(tt._load_stt_config()) or "none")
+    except Exception as e:  # noqa: BLE001
+        return f"unknown ({type(e).__name__})"
+    if provider in LOCAL_STT:
+        return ""
+    return "nowhere: no speech-to-text is set up" if provider == "none" else provider
+
 
 class Voice:
     def __init__(
@@ -45,7 +60,10 @@ class Voice:
 
             from tools.transcription_tools import transcribe_audio
 
-            p = tempfile.mktemp(suffix=".wav")
+            if remote_stt():
+                return   # nothing to warm, and the test clip would go to a cloud service
+            fd, p = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
             with wave.open(p, "wb") as w:
                 w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"\x00\x00" * 16000)
             transcribe_audio(p)
@@ -68,8 +86,8 @@ class Voice:
         Used for yes/no approvals; does not go to the agent. Setting `cancel` (the approval was
         settled some other way) stops the capture and discards what it heard, so the microphone
         is free for the next request."""
-        if self._capturing.is_set():
-            return None
+        if self._capturing.is_set() or remote_stt():
+            return None   # a spoken answer is only taken when it is transcribed on this machine
         from hermes_cli import voice as hv
 
         self._capturing.set()
@@ -97,8 +115,9 @@ class Voice:
         return parse(" ".join(got))
 
     def listen(self) -> bool:
-        """Start one voice-request capture (returns False if one is already running)."""
-        if self._capturing.is_set():
+        """Start one voice-request capture (returns False if one is already running). The caller
+        checks remote_stt() first; this refuses too."""
+        if self._capturing.is_set() or remote_stt():
             return False
         if self._speaking.is_set():
             self.hush()
