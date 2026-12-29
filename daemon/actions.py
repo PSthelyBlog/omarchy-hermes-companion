@@ -8,17 +8,25 @@ Tool policy, enforced in Hermes's ``pre_tool_call`` hook before a tool runs, Act
                 tools included, since Hermes may hand an image to an auxiliary model of another
                 provider. Once the conversation holds local data (a file read or search, a helper's
                 command output), a web search or page fetch asks the user first and shows the query
-                or URLs. Screen-derived history can steer what the model asks for, but cannot move
-                local data out unseen.
-  helper tasks  with Actions on, each ``delegate_task`` asks the user first and shows its goal;
-                a task carrying images is refused.
+                or URLs. A page fetch to an address neither the request nor a web result named asks
+                too. Reading or searching the home folder's hidden files and folders asks. A web
+                search answered by a language model (Hermes's xai / openai-native backends) is refused.
+  helper tasks  with Actions on, each ``delegate_task`` asks the user first and shows all of the task
+                (at most TASK_MAX characters); a task carrying images or Hermes's hidden
+                mixture-of-agents marker is refused. A helper runs on the companion's model with no
+                fallback provider (brain.contain_helpers), and only on the local terminal backend.
 The hook itself only escalates; Hermes's approval gate then asks the user through the Approver.
 Hermes's approvals run in manual mode in this process (manual_approvals); where its gate would
-still let a call through without asking (yolo), the call is refused instead.
+still let a call through without asking (yolo), the call is refused instead. What is spoken names
+no detail (spoken text goes to Hermes's text-to-speech service); the details are on the card.
 
 Action policy for the helper's commands (fixed, no modes):
+  network   every command runs without network access and without the session's services
+            (sandbox.py); one that needs the network (needs_network) asks first, naming it, and
+            runs outside the sandbox only on a yes
   tier 0-3  auto   — anything Hermes' guards don't flag, writes/deletes inside allowed roots
-  tier 4    ask    — Hermes dangerous-pattern / Tirith findings, or paths outside allowed roots
+  tier 4    ask    — Hermes dangerous-pattern / Tirith findings, paths outside allowed roots,
+                     hidden files and folders of the home folder
   tier 5    refuse — Hermes hardline floors (never bypassable), sudo/pkexec, system-scope systemctl
 
 The companion itself never runs commands: it calls ``delegate_task`` and the child gets
@@ -34,15 +42,28 @@ import os
 import re
 import secrets
 import shlex
+import tempfile
 import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional
-from urllib.parse import urlsplit
+
+from sandbox import MARK, SANDBOX
+from state import private_dir
 
 log = logging.getLogger("companion.actions")
+
+
+class HermesChanged(RuntimeError):
+    """This Hermes lacks something the companion relies on to keep its data on the picked models
+    (a setting it switches off, a function it replaces). The companion refuses to run rather than
+    run without that protection."""
+
+    def __init__(self, what: str):
+        super().__init__(f"This Hermes version changed {what}, which Hermes Companion relies on to keep your "
+                         "data on the models you picked. Update the companion, or stay on a Hermes it supports.")
 
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "hermes-companion"
 AUDIT_FILE = STATE_DIR / "actions.jsonl"
@@ -72,6 +93,7 @@ def _paths_in(command: str) -> list[Path]:
         toks = command.split()
     for t in toks:
         t = t.split("=", 1)[1] if t.startswith("--") and "=" in t else t
+        t = re.sub(r"^\$(HOME\b|\{HOME\})", "~", t)
         if t.startswith(("/", "~")):
             try:
                 out.append(Path(os.path.expanduser(t)).resolve())
@@ -82,9 +104,12 @@ def _paths_in(command: str) -> list[Path]:
 
 def outside_allowed_roots(command: str) -> Optional[str]:
     """First path that is outside $HOME or is a dotfile/dot-dir under $HOME, else None."""
+    scratch = _scratch()
     for p in _paths_in(command):
         if p == Path("/tmp") or str(p).startswith(("/tmp/", "/dev/null")):
             continue
+        if scratch is not None and scratch != HOME and (p == scratch or scratch in p.parents):
+            continue   # the temporary folder, wherever TMPDIR puts it
         try:
             rel = p.relative_to(HOME)
         except ValueError:
@@ -92,6 +117,49 @@ def outside_allowed_roots(command: str) -> Optional[str]:
         if any(part.startswith(".") for part in rel.parts):
             return str(p)
     return None
+
+
+def _scratch() -> Optional[Path]:
+    """The temporary folder (Hermes points TMPDIR at ~/.hermes/cache/scratch): its files are the
+    helper's own, not settings."""
+    try:
+        return Path(tempfile.gettempdir()).resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def home_dotpath(path: str) -> Optional[str]:
+    """`path` (absolute or ~) if it lies in a hidden file or folder of the home folder, where
+    settings and credentials live (~/.config, ~/.ssh, ~/.netrc, ~/.hermes…), else None. The
+    temporary folder is not counted."""
+    try:
+        p = Path(os.path.expanduser(path)).resolve()
+        rel = p.relative_to(HOME)
+    except (ValueError, OSError, RuntimeError):
+        return None
+    scratch = _scratch()
+    if scratch is not None and scratch != HOME and (p == scratch or scratch in p.parents):
+        return None
+    return str(p) if any(part.startswith(".") for part in rel.parts) else None
+
+
+# Programs whose job is the network, and package/source tools when they fetch or publish. Only for
+# the card: a command not matched here still runs without network access (see sandbox.py).
+_NET_WORD = r"(?:^|[\s;&|(`]|\$\()"
+_NETWORK_RE = re.compile(
+    _NET_WORD + r"(curl|wget2?|aria2c|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|lftp|ping6?|dig|nslookup|"
+    r"traceroute|tracepath|mtr|nmap|whois|xh|websocat|yt-dlp|youtube-dl|gh|glab|xdg-open|hermes|"
+    r"npx|uvx|bunx|pipx)\b"
+    r"|" + _NET_WORD + r"(git|pip3?|uv|npm|pnpm|yarn|bun|deno|cargo|gem|composer|go|pacman|yay|paru|flatpak|docker|"
+    r"podman|ollama|huggingface-cli|hf|omarchy)\b[^;&|\n]*?\s(clone|fetch|pull|push|ls-remote|submodule|install|add|"
+    r"update|upgrade|sync|download|get|publish|login|run|-S\w*)\b"
+    r"|\bhttp\.server\b|\b(urllib|requests|httpx|aiohttp|websockets?|socket|smtplib|ftplib|paramiko)\b|/dev/(tcp|udp)/",
+    re.I,
+)
+
+
+def needs_network(command: str) -> bool:
+    return bool(_NETWORK_RE.search(command))
 
 
 def classify(command: str) -> tuple[int, str]:
@@ -107,6 +175,9 @@ def classify(command: str) -> tuple[int, str]:
     mutating = re.search(r"(^|[\s;&|(])(rm|mv|cp|tee|truncate|shred|chmod|chown|ln|sed\s+-i|>+)\b", command)
     if bad_path and mutating:
         return 4, f"touches a path outside allowed roots: {bad_path}"
+    dot = next((str(p) for p in _paths_in(command) if home_dotpath(str(p))), None)
+    if dot:
+        return 4, f"reads or changes a hidden file or folder in your home: {dot}"
     danger, key, desc = detect_dangerous_command(command)
     if danger:
         return 4, desc or key or "dangerous pattern"
@@ -119,7 +190,7 @@ def classify(command: str) -> tuple[int, str]:
 
 # ------------------------------------------------------------------ audit
 def audit(entry: dict):
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    private_dir(STATE_DIR)
     entry = {"ts": time.time(), **entry}
     with AUDIT_FILE.open("a") as f:
         f.write(json.dumps(entry) + "\n")
@@ -150,19 +221,31 @@ class Approver:
         real command."""
         if _PLUGIN_TARGET_RE.fullmatch(command or ""):
             card = _take_card(description or "") or _Card(
-                description or command, "plugin approval", f"May I allow this: {_spoken(description or command)}?",
+                description or command, "plugin approval", "May I allow what's on the card?",
                 {"kind": "approval", "plugin": description or command})
             with self._lock:
                 decision = self._ask(card.text, card.note, card.question)
+                if card.entry.get("kind") == "network":
+                    if decision and not SANDBOX.grant(card.entry.get("call", "")):
+                        log.warning("network permit for %r was not pending; it runs without network", card.text)
+                    elif not decision:
+                        SANDBOX.discard(card.entry.get("call", ""))
                 audit({**card.entry, "decision": decision})
             return "once" if decision else "deny"
+        command, token = unmark(command)
         with self._lock:
             tier, reason = classify(command)
             if tier >= 5:
                 audit({"kind": "refused", "command": command, "reason": reason})
                 self.toast(f"Refused: {command}", "held", reason)
                 return "deny"
-            decision = self._ask(command, description or reason, f"May I run: {_spoken(command)}?")
+            if token and SANDBOX.permitted(token):
+                # The user just said yes to this very command on its network card, which named
+                # this reason too (classify uses the same detectors as Hermes's gate).
+                audit({"kind": "approval", "command": command, "reason": description or reason, "decision": True,
+                       "note": "approved on its network card"})
+                return "once"
+            decision = self._ask(command, description or reason, "May I run the command on the card?")
             audit({"kind": "approval", "command": command, "reason": description or reason, "decision": decision})
             return "once" if decision else "deny"
 
@@ -186,10 +269,19 @@ class Approver:
         done = threading.Event()   # set once settled; also stops this request's voice listener
 
         def voice():
-            v = self.listen_yes_no(timeout, done)
-            if v is not None and not done.is_set():
-                result.setdefault("v", v)
-                done.set()
+            # Listen again after an utterance that is no answer ("hmm, what is that?"), until
+            # the request is settled or times out.
+            end = time.monotonic() + timeout
+            while not done.is_set() and end - time.monotonic() > 0.5:
+                started = time.monotonic()
+                v = self.listen_yes_no(end - time.monotonic(), done)
+                if v is not None:
+                    if not done.is_set():
+                        result.setdefault("v", v)
+                        done.set()
+                    return
+                if time.monotonic() - started < 0.5:
+                    return   # no microphone (or it is busy): the card's buttons still answer
 
         threading.Thread(target=voice, daemon=True).start()
         deadline = time.time() + timeout
@@ -221,7 +313,7 @@ def decide(arg: str, pending: Optional[dict]) -> str:
     request, answer = parts
     if not pending or request != pending.get("id"):
         return "stale: no such request is waiting"
-    DECISION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    private_dir(DECISION_FILE.parent)
     tmp = DECISION_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps({"request": request, "approve": answer.lower() in ("yes", "run", "approve", "1", "true")}))
     os.replace(tmp, DECISION_FILE)
@@ -233,18 +325,30 @@ def _spoken(command: str, limit: int = 120) -> str:
     return c if len(c) <= limit else c[:limit] + "… and more"
 
 
-YES_RE = re.compile(r"\b(yes|yeah|yep|sure|go ahead|do it|ok(ay)?|approve|run it)\b", re.I)
-NO_RE = re.compile(r"\b(no|nope|don'?t|stop|cancel|skip|deny|abort)\b", re.I)
+# A spoken answer counts only when it is one of these, said on its own: anything else heard while a
+# card waits (a sentence with "okay" in it, someone else talking, a video) is not an answer.
+YES_ANSWERS = {"yes", "yes please", "yes go ahead", "yes do it", "yes run it", "go ahead", "do it", "run it",
+               "approve", "approved", "yes approve", "yes i approve", "i approve"}
+NO_RE = re.compile(r"\b(no|nope|don'?t|do not|stop|cancel|skip|deny|abort)\b", re.I)
 
 
 def parse_yes_no(text: str) -> Optional[bool]:
-    if not text:
+    """True for a standalone yes (YES_ANSWERS), False for anything with a no in it, None otherwise."""
+    words = " ".join(re.sub(r"[^\w\s']", " ", (text or "").lower()).split())
+    if not words:
         return None
-    if NO_RE.search(text):
+    if NO_RE.search(words):
         return False
-    if YES_RE.search(text):
-        return True
-    return None
+    return True if words in YES_ANSWERS else None
+
+
+_UNMARK_RE = re.compile(r"^\s*:\s+" + re.escape(MARK) + r"\s+([0-9a-f]{32});\s?")
+
+
+def unmark(command: str) -> tuple[str, Optional[str]]:
+    """(command without the network-permit mark, its token or None); see sandbox.py."""
+    m = _UNMARK_RE.match(command or "")
+    return (command[m.end():], m.group(1)) if m else (command, None)
 
 
 # ------------------------------------------------------------------ tool policy (pre-tool hook)
@@ -259,7 +363,14 @@ LOCAL_DATA_TOOLS = {"read_file", "search_files", "terminal", "process_manage", "
 # vision_analyze: Hermes may send an image, and the question about it, to an auxiliary vision model,
 # which can belong to another provider than the one the user picked.
 ALLOWED_TOOLS = OUTBOUND_TOOLS | LOCAL_DATA_TOOLS | {"write_file", "todo_list", "delegate_task"}
-CONTEXT_SHOWN = 600   # characters of a helper task's context shown on its approval card
+TASK_MAX = 1500   # characters of a helper task (goal + context): all of it is shown on its card
+MOA_MARKER = "__HERMES_MOA_TURN"   # Hermes's hidden mixture-of-agents marker (hermes_cli.moa_config)
+LLM_SEARCH_BACKENDS = {"xai", "openai-native"}   # web search answered by a language model
+_URL_RE = re.compile(r"https?://[^\s\"'<>\\)\]}]+")
+
+
+def _norm_url(url: str) -> str:
+    return str(url).strip().split("#", 1)[0].rstrip("/.,;")
 
 
 class ToolGuard:
@@ -269,31 +380,50 @@ class ToolGuard:
     (brain.TURN_LOCK) and Hermes runs the hook before each tool call of a turn, a helper's
     included, so one process-wide value is right on whichever thread a call runs.
     `local_data` stays set from the first local read until the conversation is forgotten: what a
-    read brought in stays in the history, where a later turn could still send it out."""
+    read brought in stays in the history, where a later turn could still send it out.
+    `request` is the user's words for the request running now; `known_urls` the addresses web
+    searches and fetched pages returned in this conversation. A page fetch to any other address asks
+    first: screen content can steer the model, and an address is enough to carry data out."""
 
     def __init__(self):
         self.kind: Optional[str] = None
         self.local_data = False
+        self.request = ""
+        self.known_urls: set[str] = set()
         self.approver: Optional[Approver] = None
         self._lock = threading.Lock()
         self._forget_after_turn = False
 
     @contextmanager
-    def turn(self, kind: str):
+    def turn(self, kind: str, request: str = ""):
         with self._lock:
             self.kind = kind
+            self.request = request if kind == REQUEST else ""
         _bind_approver(self.approver)
         try:
             yield
         finally:
             with self._lock:
-                self.kind = None
+                self.kind, self.request = None, ""
                 if self._forget_after_turn:
                     self.local_data = self._forget_after_turn = False
+                    self.known_urls = set()
+            SANDBOX.clear()
 
     def note_local_data(self):
         with self._lock:
             self.local_data = True
+
+    def note_urls(self, text: str):
+        found = {_norm_url(u) for u in _URL_RE.findall(text or "")}
+        with self._lock:
+            self.known_urls |= found
+
+    def unrequested_urls(self, urls: list[str]) -> list[str]:
+        """The URLs of a page fetch that neither the user's request nor an earlier web result named."""
+        with self._lock:
+            request, known = self.request, set(self.known_urls)
+        return [u for u in urls if _norm_url(u) not in known and _norm_url(u) not in request]
 
     def forget(self):
         """The conversation was dropped. A turn still running keeps what it read until it ends
@@ -301,6 +431,7 @@ class ToolGuard:
         with self._lock:
             if self.kind is None:
                 self.local_data = False
+                self.known_urls = set()
             else:
                 self._forget_after_turn = True
 
@@ -376,22 +507,17 @@ def _block(message: str) -> dict:
 
 
 # ------------------------------------------------------------------ cards
-def _host(url: str) -> str:
-    try:
-        return urlsplit(url).hostname or url
-    except ValueError:
-        return url
+# A card shows the whole call. What is spoken only names the kind of call: spoken text goes to the
+# text-to-speech service Hermes uses, so the details stay on the card.
+def _urls(args: dict) -> list[str]:
+    return [str(u) for u in args["urls"]] if isinstance(args.get("urls"), list) else []
 
 
 def _outbound_card(tool_name: str, args: dict) -> tuple[str, str]:
     """(card text, spoken question) for a web search or page fetch."""
     if tool_name == "web_search":
-        query = str(args.get("query", ""))
-        return f"web search: {query}", f"May I search the web for: {_spoken(query)}?"
-    urls = [str(u) for u in args["urls"]] if isinstance(args.get("urls"), list) else []
-    hosts = ", ".join(sorted({_host(u) for u in urls})) or "the web"
-    pages = "a page" if len(urls) == 1 else f"{len(urls)} pages"
-    return "open: " + "\n".join(urls), f"May I open {pages} on {_spoken(hosts)}?"
+        return f"web search: {args.get('query', '')}", "May I search the web for the query on the card?"
+    return "open: " + "\n".join(_urls(args)), "May I open the pages on the card?"
 
 
 def _delegation_tasks(args: dict) -> list[dict]:
@@ -403,39 +529,67 @@ def _delegation_tasks(args: dict) -> list[dict]:
     return tasks
 
 
+def _task_text(args: dict) -> str:
+    """Everything a delegate_task call hands a helper in words: goals, contexts, a steer message."""
+    parts = [str(t.get(k) or "") for t in _delegation_tasks(args) for k in ("goal", "context")]
+    return "\n".join(parts + [str(args.get("message") or "")])
+
+
 def _delegation_card(args: dict) -> Optional[tuple[str, str]]:
-    """(card text, spoken question) for a delegate_task call that starts or steers work, else None."""
+    """(card text, spoken question) for a delegate_task call that starts or steers work, else None.
+    The card holds all of the task (TASK_MAX keeps it readable)."""
     action = str(args.get("action") or "spawn")
     if action == "steer":
-        message = str(args.get("message", ""))
-        return f"tell the helper: {message}", f"May I tell the helper: {_spoken(message)}?"
+        return f"tell the helper: {args.get('message', '')}", "May I pass the message on the card to the helper?"
     if action != "spawn":
         return None   # list / stop: no new work
-    parts, goals = [], []
+    parts = []
     for task in _delegation_tasks(args):
-        goal = str(task.get("goal", "")).strip()
-        goals.append(goal)
-        part = goal or "(no goal)"
+        part = str(task.get("goal", "")).strip() or "(no goal)"
         context = str(task.get("context") or "").strip()
         if context:
-            more = len(context) - CONTEXT_SHOWN
-            part += "\ncontext: " + context[:CONTEXT_SHOWN] + (f" … (+{more} characters)" if more > 0 else "")
+            part += "\ncontext: " + context
         parts.append(part)
-    return "\n\n".join(parts) or "(no task)", f"May I hand this to the helper: {_spoken('; '.join(goals) or 'an empty task')}?"
+    return "\n\n".join(parts) or "(no task)", "May I hand the task on the card to the helper?"
 
 
-# ------------------------------------------------------------------ the hook
-def pre_tool_call(tool_name: str = "", args: Optional[dict] = None, **_) -> Optional[dict]:
+# ------------------------------------------------------------------ the hooks
+def pre_tool_call(tool_name: str = "", args: Optional[dict] = None, tool_call_id: str = "", **_) -> Optional[dict]:
     """Hermes ``pre_tool_call`` hook (in-process: the companion's tool calls and its helpers'), run
     before the tool. A failure here refuses the call (Hermes would too)."""
     try:
-        return _check(tool_name, args if isinstance(args, dict) else {})
+        return _check(tool_name, args if isinstance(args, dict) else {}, str(tool_call_id or ""))
     except Exception as e:  # noqa: BLE001
         log.exception("tool policy failed for %s", tool_name)
         return _block(f"Refused by Hermes Companion: its tool policy could not check this call ({type(e).__name__}).")
 
 
-def _check(tool_name: str, args: dict) -> Optional[dict]:
+def network_permit_hook(tool_name: str = "", args: Optional[dict] = None, tool_call_id: str = "", **_) -> Optional[dict]:
+    """Hermes ``pre_tool_call`` hook, registered before the policy: marks a helper command that needs
+    the network for a one-time permit (sandbox.py). The permit is written only when the user says yes
+    on the card the policy asks with; without it the command runs without network access."""
+    try:
+        if tool_name != "terminal" or GUARD.kind != REQUEST or not SANDBOX.available or not tool_call_id:
+            return None
+        cmd = str((args or {}).get("command", ""))
+        if not needs_network(cmd) or classify(cmd)[0] >= 5:
+            return None
+        return {"action": "modify", "args": {"command": SANDBOX.mark(cmd, str(tool_call_id))}}
+    except Exception:  # noqa: BLE001
+        log.exception("network permit hook failed")
+        return None
+
+
+def post_tool_call(tool_name: str = "", result=None, **_):
+    """Hermes ``post_tool_call`` hook: remembers the addresses web results returned (GUARD.known_urls)."""
+    try:
+        if tool_name in OUTBOUND_TOOLS and GUARD.kind == REQUEST:
+            GUARD.note_urls(result if isinstance(result, str) else json.dumps(result, default=str))
+    except Exception:  # noqa: BLE001
+        log.debug("post_tool_call hook failed", exc_info=True)
+
+
+def _check(tool_name: str, args: dict, call_id: str = "") -> Optional[dict]:
     if GUARD.kind != REQUEST:
         # Screen ticks get no tools; neither does anything outside a turn.
         audit({"kind": "refused", "tool": tool_name, "reason": "screen tick" if GUARD.kind == SCREEN else "outside a request"})
@@ -444,32 +598,65 @@ def _check(tool_name: str, args: dict) -> Optional[dict]:
         audit({"kind": "refused", "tool": tool_name, "reason": "not one of the companion's tools"})
         return _block(f"Refused by Hermes Companion: {tool_name} is not one of its tools (it loads no images either). "
                       "Answer without it.")
-    if tool_name == "delegate_task" and str(args.get("action") or "spawn") in ("spawn", "steer"):
-        elsewhere = _helpers_routed_elsewhere()
-        if elsewhere:
-            audit({"kind": "refused", "tool": tool_name, "reason": f"helpers would run elsewhere: {elsewhere}"})
-            return _block(f"Refused by Hermes Companion: Hermes's delegation settings ({elsewhere}) would run the helper "
-                          "on another model than the companion's. Tell the user.")
     if tool_name == "delegate_task":
-        if any(task.get("images") for task in _delegation_tasks(args)):
-            audit({"kind": "refused", "tool": tool_name, "reason": "helper task with images"})
-            return _block("Refused by Hermes Companion: a helper task cannot carry images. Describe what is needed instead.")
-        card = _delegation_card(args)
-        return _escalate(card[0], "helper task", card[1], {"kind": "delegate", "task": card[0]}) if card else None
-    if GUARD.local_data and tool_name in OUTBOUND_TOOLS:
+        return _delegate_policy(args)
+    if tool_name == "web_search":
+        backend = _search_backend()
+        if backend in LLM_SEARCH_BACKENDS:
+            audit({"kind": "refused", "tool": tool_name, "reason": f"web search backend {backend} is a language model"})
+            return _block(f"Refused by Hermes Companion: Hermes's web search backend ({backend}) is a language model, and "
+                          "the companion sends your data only to the models you picked. Tell the user.")
+    if tool_name in OUTBOUND_TOOLS and GUARD.local_data:
         text, question = _outbound_card(tool_name, args)
         return _escalate(text, "leaves this machine; a local file was read", question,
                          {"kind": "outbound", "tool": tool_name, "detail": text})
-    directive = _action_policy(tool_name, args)
+    if tool_name == "web_extract" and GUARD.unrequested_urls(_urls(args)):
+        text, question = _outbound_card(tool_name, args)
+        return _escalate(text, "opens an address your request didn't name", question,
+                         {"kind": "outbound", "tool": tool_name, "detail": text})
+    directive = _action_policy(tool_name, args, call_id)
     if tool_name in LOCAL_DATA_TOOLS:
         GUARD.note_local_data()   # also when it waits for a yes, which may let it run
     return directive
 
 
+def _delegate_policy(args: dict) -> Optional[dict]:
+    action = str(args.get("action") or "spawn")
+    if action in ("spawn", "steer"):
+        why = _helpers_unavailable()
+        if why:
+            audit({"kind": "refused", "tool": "delegate_task", "reason": why})
+            return _block(f"Refused by Hermes Companion: {why}. Tell the user.")
+        if MOA_MARKER in _task_text(args):
+            audit({"kind": "refused", "tool": "delegate_task", "reason": "mixture-of-agents marker"})
+            return _block("Refused by Hermes Companion: the task carries Hermes's hidden mixture-of-agents marker, which "
+                          "would send it to other models. Write the task in plain words.")
+        if len(_task_text(args)) > TASK_MAX:
+            audit({"kind": "refused", "tool": "delegate_task", "reason": "task too long for its card"})
+            return _block(f"Refused by Hermes Companion: a helper task must fit on the user's approval card, at most "
+                          f"{TASK_MAX} characters of goal and context. Shorten it.")
+    if any(task.get("images") for task in _delegation_tasks(args)):
+        audit({"kind": "refused", "tool": "delegate_task", "reason": "helper task with images"})
+        return _block("Refused by Hermes Companion: a helper task cannot carry images. Describe what is needed instead.")
+    card = _delegation_card(args)
+    return _escalate(card[0], "helper task", card[1], {"kind": "delegate", "task": card[0]}) if card else None
+
+
+def _helpers_unavailable() -> str:
+    """Why the companion won't start a helper here, "" if it will."""
+    if not SANDBOX.available:
+        return (f"helper commands can't be run without network access on this system ({SANDBOX.reason}), so the "
+                "companion starts no helpers")
+    elsewhere = _helpers_routed_elsewhere()
+    if elsewhere:
+        return f"Hermes's settings ({elsewhere}) would run the helper on another model or machine than the companion's"
+    return ""
+
+
 def _helpers_routed_elsewhere() -> str:
-    """The Hermes `delegation` settings that would run a helper on another model than the companion's
-    (by default a helper inherits its parent's provider, model and credentials), "" if none.
-    Also when this Hermes can't say."""
+    """The Hermes settings that would run a helper on another model than the companion's (by default
+    a helper inherits its parent's provider, model and credentials) or its commands on another
+    machine (a terminal backend other than local), "" if none. Also when this Hermes can't say."""
     try:
         from tools.delegate_tool_config import _load_config
         cfg = _load_config()
@@ -478,7 +665,26 @@ def _helpers_routed_elsewhere() -> str:
     pinned = [f"delegation.{k}: {cfg[k]}" for k in ("provider", "model", "base_url") if str(cfg.get(k) or "").strip()]
     if str(cfg.get("backend") or "default").strip() not in ("", "default"):
         pinned.append(f"delegation.backend: {cfg['backend']}")
+    try:
+        try:
+            from terminal_backends.config import _tenv     # Hermes 0.23+
+        except ImportError:
+            from tools.terminal_tool_config import _tenv   # earlier releases
+        backend = str(_tenv("TERMINAL_ENV", "local") or "local").strip()
+    except Exception:
+        backend = "unknown"
+    if backend != "local":
+        pinned.append(f"terminal backend: {backend}")
     return ", ".join(pinned)
+
+
+def _search_backend() -> str:
+    """The backend Hermes's web_search uses, "" if this Hermes can't say."""
+    try:
+        from tools.web_tools import _get_search_backend
+        return str(_get_search_backend() or "").strip().lower()
+    except Exception:
+        return ""
 
 
 def _hermes_approval_mode() -> str:
@@ -502,35 +708,50 @@ def _hermes_will_ask(command: str) -> bool:
         return False
 
 
-def _action_policy(tool_name: str, args: dict) -> Optional[dict]:
-    """The helper's commands and file writes:
-    - terminal: tier 5 → block; tier 4 → ask the user (toast + voice), tier 0-3 runs.
-    - file writes outside allowed roots and reads of credential files → ask the user."""
+_CREDENTIAL_RE = re.compile(r"(\.ssh/|\.gnupg/|\.aws/|/\.env$|auth\.json|id_(rsa|ed25519)|\.pem$)")
+
+
+def _action_policy(tool_name: str, args: dict, call_id: str = "") -> Optional[dict]:
+    """The helper's commands and the file tools:
+    - terminal: tier 5 → block; a command that needs the network → ask, naming network access
+      (it runs outside the sandbox only on a yes); tier 4 → ask; else it runs, without network.
+    - writes outside the home folder or into its hidden files and folders → ask.
+    - reads and searches of hidden files and folders in the home folder, and credential files → ask."""
     if tool_name == "terminal":
         cmd = str(args.get("command", ""))
         tier, reason = classify(cmd)
         if tier >= 5:
             audit({"kind": "refused", "command": cmd, "reason": reason})
             return _block(f"Refused by Hermes Companion policy ({reason}). Tell the user instead.")
+        if needs_network(cmd):
+            if not call_id or not SANDBOX.available:
+                audit({"kind": "refused", "command": cmd, "reason": "network access can't be granted to this call"})
+                return _block("Refused by Hermes Companion: this command needs network access, which can't be granted "
+                              "to this call. Tell the user.")
+            note = "needs network access" + (f"; {reason}" if tier == 4 else "")
+            return _escalate(cmd, note, "May I run the command on the card, with network access?",
+                             {"kind": "network", "command": cmd, "call": call_id, **({"reason": reason} if tier == 4 else {})})
         if tier == 4:
             if _hermes_will_ask(cmd):
                 return None   # asking here too would ask twice
-            return _escalate(cmd, reason, f"May I run: {_spoken(cmd)}?", {"kind": "approval", "command": cmd, "reason": reason})
+            return _escalate(cmd, reason, "May I run the command on the card?", {"kind": "approval", "command": cmd, "reason": reason})
         audit({"kind": "run", "command": cmd})
         return None
-    if tool_name in FILE_TOOLS:
-        path = str(args.get("path", ""))
+    if tool_name in FILE_TOOLS or tool_name == "search_files":
+        path = str(args.get("path", "") or "")
         if not path:
             return None
-        bad = outside_allowed_roots(path if path.startswith(("/", "~")) else str(Path.cwd() / path))
-        if bad and tool_name != "read_file":
-            return _escalate(f"{tool_name}: {path}", "outside your home folder or in a dotfile",
-                             f"May I change {_spoken(path)}?", {"kind": "approval", "tool": tool_name, "path": path})
-        if tool_name == "read_file" and re.search(r"(\.ssh/|\.gnupg/|\.aws/|/\.env$|auth\.json|id_(rsa|ed25519)|\.pem$)", path):
-            return _escalate(f"read_file: {path}", "credential file", f"May I read {_spoken(path)}?",
-                             {"kind": "approval", "tool": tool_name, "path": path})
-        if tool_name != "read_file":
+        full = path if path.startswith(("/", "~")) else str(Path.cwd() / path)
+        if tool_name in ("write_file", "patch"):
+            if outside_allowed_roots(full):
+                return _escalate(f"{tool_name}: {path}", "outside your home folder or in a hidden file",
+                                 "May I change the file on the card?", {"kind": "approval", "tool": tool_name, "path": path})
             audit({"kind": "write", "tool": tool_name, "path": path})
+            return None
+        if home_dotpath(full) or _CREDENTIAL_RE.search(path):
+            what = "search the folder" if tool_name == "search_files" else "read the file"
+            return _escalate(f"{tool_name}: {path}", "a hidden file or folder of your home, where settings and credentials live",
+                             f"May I {what} on the card?", {"kind": "approval", "tool": tool_name, "path": path})
     return None
 
 
@@ -539,6 +760,8 @@ def manual_approvals():
     approval goes to the user through the Approver. In smart mode a guardian model (an auxiliary
     model call) would judge the commands Hermes flags, and `off` would approve without asking."""
     from tools import approval_context
+    if not callable(getattr(approval_context, "_get_approval_mode", None)):
+        raise HermesChanged("how it reads its approval mode (tools.approval_context._get_approval_mode)")
     approval_context._get_approval_mode = lambda: "manual"
 
 
@@ -546,8 +769,16 @@ def install_hook(approver: Approver):
     GUARD.approver = approver
     manual_approvals()
     from hermes_cli.plugins import get_plugin_manager
-    pm = get_plugin_manager()
-    pm._hooks.setdefault("pre_tool_call", []).append(pre_tool_call)
+    hooks = getattr(get_plugin_manager(), "_hooks", None)
+    if not isinstance(hooks, dict):
+        raise HermesChanged("its plugin hook registry (PluginManager._hooks)")
+    pre = hooks.setdefault("pre_tool_call", [])
+    for hook in (network_permit_hook, pre_tool_call):   # the mark first; Hermes merges it before asking
+        if hook not in pre:
+            pre.append(hook)
+    post = hooks.setdefault("post_tool_call", [])
+    if post_tool_call not in post:
+        post.append(post_tool_call)
 
 
 # ------------------------------------------------------------------ child prompt

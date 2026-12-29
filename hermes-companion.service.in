@@ -21,6 +21,8 @@ Environment=HERMES_SUPERVISED_CHILD=1
 # but keeps interpreter flags.
 ExecStart=/usr/bin/python3 -u @PLUGIN_DIR@/daemon/companion.py
 Restart=on-failure
+# 78 (EX_CONFIG): Hermes is missing, or lacks something the companion needs; a restart would not help.
+RestartPreventExitStatus=78
 RestartSec=5
 MemoryMax=6G
 Nice=5

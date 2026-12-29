@@ -196,7 +196,10 @@ class AgentsHaveNoImageToolsOrCompression(unittest.TestCase):
                          "vision_analyze", "terminal", "delegate_task"]
                 self.tools = [{"function": {"name": n}} for n in names]
                 self.compression_enabled = True
-                self.context_compressor = types.SimpleNamespace(_micro_compact_enabled=True)
+                self.context_compressor = types.SimpleNamespace(_micro_compact_enabled=True, _micro_compact=None)
+                self._fallback_chain = [{"provider": "openrouter", "model": "other/model"}]
+                self._describe_image_for_anthropic_fallback = lambda url, role: "described by an auxiliary model"
+                self._model_supports_vision = lambda: False
 
         fake = types.ModuleType("run_agent")
         fake.AIAgent = FakeAIAgent
@@ -208,6 +211,33 @@ class AgentsHaveNoImageToolsOrCompression(unittest.TestCase):
                     self.assertNotIn("vision_analyze", a.valid_tool_names)
                     self.assertFalse(a.compression_enabled)
                     self.assertFalse(a.context_compressor._micro_compact_enabled)
+                    self.assertEqual(a._fallback_chain, [])
+                    self.assertEqual(a._describe_image_for_anthropic_fallback("data:...", "user"), brain.IMAGE_WITHHELD)
+                    self.assertFalse(a._model_supports_vision())
+            seeing = brain._make_agent(ModelSpec("anthropic", "m"), "P", "", tools=False, max_iterations=1, sees=True)
+            self.assertTrue(seeing._model_supports_vision())   # the picked vision model gets frames natively
+
+    def test_micro_compaction_is_switched_off_wherever_hermes_has_it(self):
+        def hermes(**compressor):
+            return types.SimpleNamespace(compression_enabled=True, context_compressor=types.SimpleNamespace(**compressor))
+        has_it = hermes(_micro_compact=None, _micro_compact_enabled=True)
+        brain._no_compression(has_it)
+        self.assertFalse(has_it.context_compressor._micro_compact_enabled)
+        retired = hermes()                        # Hermes 1.x: the feature is gone, switch and all
+        brain._no_compression(retired)
+        self.assertFalse(retired.compression_enabled)
+        with self.assertRaisesRegex(brain.HermesChanged, "micro-compaction switch"):
+            brain._no_compression(hermes(_micro_compact=None))    # still there, but its switch was renamed
+
+    def test_a_changed_hermes_is_refused(self):
+        class OlderAIAgent:
+            def __init__(self, **kw):
+                self.tools, self.compression_enabled, self.context_compressor = [], True, None
+
+        fake = types.ModuleType("run_agent")
+        fake.AIAgent = OlderAIAgent
+        with mock.patch.dict(sys.modules, {"run_agent": fake}), self.assertRaisesRegex(brain.HermesChanged, "fallback chain"):
+            brain._make_agent(ModelSpec("anthropic", "m"), "P", "", tools=False, max_iterations=1)
 
 
 if __name__ == "__main__":
